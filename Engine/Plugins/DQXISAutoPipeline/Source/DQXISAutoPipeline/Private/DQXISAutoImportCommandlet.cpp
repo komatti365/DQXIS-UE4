@@ -258,6 +258,16 @@ static bool ImportSkeletalFbxToPath(
 	UMaterialInstanceConstant* BaseSkinMI,
 	bool bImportMaterials)
 {
+	if (DestFolderPath.IsEmpty() || TargetAssetName.IsEmpty() || !DestFolderPath.StartsWith(TEXT("/Game/")))
+	{
+		UE_LOG(LogDQXISAutoImport, Error, TEXT("Invalid destination path/asset name: '%s/%s'"), *DestFolderPath, *TargetAssetName);
+		return false;
+	}
+	if (!TargetSkeleton)
+	{
+		UE_LOG(LogDQXISAutoImport, Error, TEXT("Null TargetSkeleton passed for %s/%s"), *DestFolderPath, *TargetAssetName);
+		return false;
+	}
 	if (!FPaths::FileExists(FbxFilePath))
 	{
 		UE_LOG(LogDQXISAutoImport, Error, TEXT("FBX file does not exist: %s"), *FbxFilePath);
@@ -306,13 +316,22 @@ static bool ImportSkeletalFbxToPath(
 	}
 
 	FString ExistingFilename;
+	FString BackupFilename;
+	bool bHasBackup = false;
 	if (FPackageName::TryConvertLongPackageNameToFilename(FullPkgPath, ExistingFilename, FPackageName::GetAssetPackageExtension()))
 	{
 		if (IFileManager::Get().FileExists(*ExistingFilename))
 		{
-			const bool bDeleted = IFileManager::Get().Delete(*ExistingFilename, false, true, true);
-			UE_LOG(LogDQXISAutoImport, Display, TEXT("Deleted existing asset file before import [%s]: %s"),
-				bDeleted ? TEXT("OK") : TEXT("FAIL"), *ExistingFilename);
+			BackupFilename = ExistingFilename + TEXT(".dqxis_bak");
+			IFileManager::Get().Delete(*BackupFilename, false, true, true);
+			if (IFileManager::Get().Move(*BackupFilename, *ExistingFilename, true, true, false, false))
+			{
+				bHasBackup = true;
+			}
+			else
+			{
+				IFileManager::Get().Delete(*ExistingFilename, false, true, true);
+			}
 		}
 	}
 
@@ -344,7 +363,15 @@ static bool ImportSkeletalFbxToPath(
 	if (!SkelMesh)
 	{
 		UE_LOG(LogDQXISAutoImport, Error, TEXT("FBX import returned null for %s"), *FbxFilePath);
+		if (bHasBackup && !ExistingFilename.IsEmpty())
+		{
+			IFileManager::Get().Move(*ExistingFilename, *BackupFilename, true, true, false, false);
+		}
 		return false;
+	}
+	if (bHasBackup)
+	{
+		IFileManager::Get().Delete(*BackupFilename, false, true, true);
 	}
 
 	if (TargetSkeleton)
@@ -362,7 +389,7 @@ static bool ImportSkeletalFbxToPath(
 			UTexture2D* DiffuseTex = ExtractPrimaryTextureFromMaterial(OrigMat);
 
 			FString RawName = OrigMat ? OrigMat->GetName() : FString::Printf(TEXT("MMD_%02d"), SlotIdx);
-			const bool bIsSkin = RawName.StartsWith(TEXT("M_MMDSKIN")) || RawName.Contains(TEXT("SKIN"));
+			const bool bIsSkin = RawName.StartsWith(TEXT("M_MMDSKIN"), ESearchCase::IgnoreCase);
 			UMaterialInstanceConstant* ParentMI = (bIsSkin && BaseSkinMI) ? BaseSkinMI : BaseCharaMI;
 
 			FString MIName = RawName;
@@ -384,6 +411,17 @@ static bool ImportSkeletalFbxToPath(
 			const FString MIPkgPath = DestFolderPath + TEXT("/") + MIName;
 			UPackage* MIPkg = CreatePackage(nullptr, *MIPkgPath);
 			MIPkg->FullyLoad();
+
+			if (UObject* OldMI = StaticFindObjectFast(nullptr, MIPkg, FName(*MIName)))
+			{
+				OldMI->ClearFlags(RF_Public | RF_Standalone);
+				OldMI->Rename(
+					nullptr,
+					GetTransientPackage(),
+					REN_DontCreateRedirectors | REN_NonTransactional | REN_ForceNoResetLoaders
+				);
+				OldMI->MarkPendingKill();
+			}
 
 			UMaterialInstanceConstant* MIC = NewObject<UMaterialInstanceConstant>(
 				MIPkg, FName(*MIName), RF_Public | RF_Standalone);
@@ -432,6 +470,10 @@ static bool ImportSkeletalFbxToPath(
 	SkelMesh->PostEditChange();
 	SkelMesh->MarkPackageDirty();
 	FAssetRegistryModule::AssetCreated(SkelMesh);
+	if (bHasBackup && !BackupFilename.IsEmpty() && IFileManager::Get().FileExists(*BackupFilename))
+	{
+		IFileManager::Get().Delete(*BackupFilename, false, true, true);
+	}
 	return true;
 }
 
